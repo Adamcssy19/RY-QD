@@ -12,6 +12,7 @@
   stealth/指纹注入都会被识别，反而过不了；干净的有头浏览器实测可通过。
   因此本脚本改为 DrissionPage 驱动 **Xvfb 有头 Chromium**，
   使用浏览器原生 UA，不做任何伪装；签到/登录后主动点击 Cap 按钮并等待。
+  多账号时每个账号独立启动一个浏览器实例和临时 profile，互不共享状态。
   Linux 无显示器时用 xvfb-run 启动（见 yml）。
 
 依赖：
@@ -33,6 +34,7 @@
 
 import os
 import random
+import shutil
 import sys
 import tempfile
 import time
@@ -61,6 +63,33 @@ CAP_ENDPOINT = "https://cap.rainyun.cn/d70bd4ba88/"
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36")
+
+# 注入页面的 fetch 钩子：记录 reward 相关请求（方法/状态/响应体）到 window.__ryFetchLog
+FETCH_HOOK_JS = r"""
+(() => {
+  if (window.__ryFetchHookInstalled) return;
+  window.__ryFetchHookInstalled = true;
+  window.__ryFetchLog = [];
+  const orig = window.fetch;
+  if (!orig) return;
+  window.fetch = async function (...args) {
+    const r = await orig.apply(this, args);
+    try {
+      const req = args[0];
+      const url = (typeof req === 'string') ? req : ((req && req.url) || '');
+      const method = ((args[1] && args[1].method) || (req && req.method) || 'GET').toUpperCase();
+      if (url.indexOf('reward') >= 0) {
+        const clone = r.clone();
+        clone.text().then((t) => {
+          window.__ryFetchLog.push({url: url, method: method, status: r.status, body: t.slice(0, 500)});
+          if (window.__ryFetchLog.length > 30) window.__ryFetchLog.shift();
+        }).catch(() => {});
+      }
+    } catch (e) {}
+    return r;
+  };
+})();
+"""
 
 ERR_CAPTCHA = 10004          # 需要人机验证
 ERR_LOGIN_FAIL = 30012       # 账号密码错误
@@ -126,7 +155,7 @@ def find_chrome():
 # 浏览器封装
 # ----------------------------------------------------------------------------
 class RainyunBrowser:
-    """一个浏览器实例复用到底，每个账号只清 cookie，省去反复启动的开销。"""
+    """每个账号一个独立浏览器实例（独立 user-data 目录），互不共享状态。"""
 
     def __init__(self):
         path = find_chrome()
@@ -145,17 +174,32 @@ class RainyunBrowser:
         # Cap 会检测自动化环境，刻意保持浏览器原生特征：
         # 不注入 stealth / 指纹脚本，不改 User-Agent，也不加 AutomationControlled 伪装。
         # 实测干净的有头浏览器（Xvfb）才能通过 Cap 校验。
-        # 用临时目录当浏览器配置目录，避免无写权限
+        # 每个实例用独立临时目录：cookie / localStorage / IndexedDB / Cap 验证缓存
+        # 以及浏览器指纹都互不共享，避免上一个账号的状态污染下一个账号。
         user_dir = os.environ.get("BROWSER_DATA_DIR", "").strip()
         if not user_dir:
-            user_dir = os.path.join(tempfile.gettempdir(), f"ry_{os.getpid()}")
+            user_dir = os.path.join(
+                tempfile.gettempdir(),
+                f"ry_{os.getpid()}_{int(time.time() * 1000)}")
         co.set_user_data_path(user_dir)
+        self.user_dir = user_dir
         self.page = ChromiumPage(co)
+        # 注入 fetch 钩子，记录签到接口的真实返回，方便排查"验证未通过"具体原因
+        try:
+            self.page.run_cdp(
+                "Page.addScriptToEvaluateOnNewDocument", source=FETCH_HOOK_JS)
+        except Exception as e:
+            if DEBUG:
+                log(f"注入 fetch 钩子失败：{e}", "WARN")
 
     # ---------------- 基础 ----------------
     def quit(self):
         try:
             self.page.quit()
+        except Exception:
+            pass
+        try:
+            shutil.rmtree(self.user_dir, ignore_errors=True)
         except Exception:
             pass
 
@@ -167,6 +211,37 @@ class RainyunBrowser:
 
     def js(self, script, timeout=None):
         return self.page.run_js(script, timeout=timeout) if timeout else self.page.run_js(script)
+
+    def _safe_click(self, ele):
+        """点击元素；元素存在但无尺寸（NoRectError）时退化为 JS 点击。"""
+        try:
+            ele.click()
+            return True
+        except Exception as e:
+            if DEBUG:
+                log(f"常规点击失败（{e}），改用 JS 点击", "WARN")
+            try:
+                ele.click(by_js=True)
+                return True
+            except Exception as e2:
+                log(f"点击元素失败：{e2}", "WARN")
+                return False
+
+    def _log_checkin_posts(self):
+        """把签到相关的 POST 请求真实返回打进日志，便于诊断被拒原因。"""
+        try:
+            logs = self.js("return window.__ryFetchLog || [];") or []
+        except Exception:
+            return
+        seen = 0
+        for e in logs:
+            if str(e.get("method", "")).upper() != "POST":
+                continue
+            seen += 1
+            body = str(e.get("body", ""))[:300]
+            log(f"签到接口返回：{e.get('url')} -> HTTP {e.get('status')} {body}", "WARN")
+        if not seen:
+            log("未捕获到签到 POST 响应（页面点击可能没触发请求）", "WARN")
 
     def api_get(self, path):
         """在页面上下文里调用接口，cookie / CSRF 天然正确。"""
@@ -349,7 +424,7 @@ class RainyunBrowser:
         if not badge:
             # 页面没渲染出来时，退化为直接调接口（带 token 的情况很少见）
             return False, "签到入口未出现", None
-        badge.click()
+        self._safe_click(badge)
         time.sleep(1.2)
 
         icon_cls = "daily-check-in__icon--point" if reward == "point" else "daily-check-in__icon--ticket"
@@ -366,7 +441,7 @@ class RainyunBrowser:
             self.page.listen.start("user/reward/tasks")
         except Exception:
             pass
-        btn.click()
+        self._safe_click(btn)
         # 等控件出现并点击；控件一出现就点，不等满
         widget_seen = False
         for _ in range(10):
@@ -389,6 +464,7 @@ class RainyunBrowser:
         if done2:
             data = self.get_user() or {}
             return True, f"签到成功（{'积分' if reward == 'point' else '抽奖券'}），当前积分 {data.get('Points')}", data
+        self._log_checkin_posts()
         return False, "签到请求未成功（可能验证未通过）", None
 
     def withdraw(self, points, target):
@@ -447,65 +523,68 @@ def main():
     log(f"共 {len(accounts)} 个账号，签到奖励：{'积分' if CHECKIN_REWARD == 'point' else '抽奖券'}")
     log(f"浏览器模式：{'headless' if HEADLESS else '有窗口'}")
 
-    try:
-        browser = RainyunBrowser()
-    except Exception as e:
-        log(f"浏览器启动失败：{e}", "ERROR")
+    if not find_chrome():
+        log("浏览器启动失败：未找到 Chromium/Chrome，请设置环境变量 CHROME_PATH", "ERROR")
         return 1
 
     ok_count = 0
     fail_count = 0
     results = []
-    try:
-        for idx, (user, pwd) in enumerate(accounts, 1):
-            log(f"—— [{idx}/{len(accounts)}] {user} ——")
-            item = {"user": user, "ok": False, "msg": ""}
-            try:
-                # 登录：失败自动重试一次（验证偶发失败、网络抖动都靠这个兜底）
+    for idx, (user, pwd) in enumerate(accounts, 1):
+        log(f"—— [{idx}/{len(accounts)}] {user} ——")
+        item = {"user": user, "ok": False, "msg": ""}
+        browser = None
+        try:
+            # 每个账号用全新浏览器实例 + 全新临时 profile：
+            # 上一个账号的 cookie / localStorage / Cap 缓存 / 指纹都不带入下一个。
+            browser = RainyunBrowser()
+
+            # 登录：失败自动重试一次（验证偶发失败、网络抖动都靠这个兜底）
+            ok, msg = browser.login(user, pwd)
+            if not ok:
+                log(f"{msg}，5 秒后重试一次", "WARN")
+                time.sleep(5)
                 ok, msg = browser.login(user, pwd)
-                if not ok:
-                    log(f"{msg}，5 秒后重试一次", "WARN")
-                    time.sleep(5)
-                    ok, msg = browser.login(user, pwd)
-                if not ok:
-                    log(msg, "ERROR")
-                    item["msg"] = msg
-                    fail_count += 1
-                    results.append(item)
-                    continue
-                log(msg)
-
-                ok2, msg2, data = browser.checkin(CHECKIN_REWARD)
-                if not ok2:
-                    log(f"{msg2}，重试一次", "WARN")
-                    time.sleep(3)
-                    ok2, msg2, data = browser.checkin(CHECKIN_REWARD)
-                if ok2:
-                    log(msg2, "SUCCESS")
-                    item["ok"] = True
-                    item["msg"] = msg2
-                    ok_count += 1
-                else:
-                    log(msg2, "ERROR")
-                    item["msg"] = msg2
-                    fail_count += 1
-
-                if WITHDRAW_ENABLE and item["ok"]:
-                    w_ok, w_msg = browser.withdraw(WITHDRAW_POINTS, WITHDRAW_TARGET)
-                    if w_ok is not None:
-                        log(w_msg, "SUCCESS" if w_ok else "WARN")
-            except Exception:
-                log("处理异常：\n" + traceback.format_exc(), "ERROR")
-                item["msg"] = "运行异常"
+            if not ok:
+                log(msg, "ERROR")
+                item["msg"] = msg
                 fail_count += 1
-            results.append(item)
+                results.append(item)
+                continue
+            log(msg)
 
-            if idx < len(accounts):
-                delay = ACCOUNT_DELAY + random.randint(0, 5)
-                log(f"等待 {delay} 秒后处理下一个账号")
-                time.sleep(delay)
-    finally:
-        browser.quit()
+            ok2, msg2, data = browser.checkin(CHECKIN_REWARD)
+            if not ok2:
+                log(f"{msg2}，重试一次", "WARN")
+                time.sleep(3)
+                ok2, msg2, data = browser.checkin(CHECKIN_REWARD)
+            if ok2:
+                log(msg2, "SUCCESS")
+                item["ok"] = True
+                item["msg"] = msg2
+                ok_count += 1
+            else:
+                log(msg2, "ERROR")
+                item["msg"] = msg2
+                fail_count += 1
+
+            if WITHDRAW_ENABLE and item["ok"]:
+                w_ok, w_msg = browser.withdraw(WITHDRAW_POINTS, WITHDRAW_TARGET)
+                if w_ok is not None:
+                    log(w_msg, "SUCCESS" if w_ok else "WARN")
+        except Exception:
+            log("处理异常：\n" + traceback.format_exc(), "ERROR")
+            item["msg"] = "运行异常"
+            fail_count += 1
+        finally:
+            if browser is not None:
+                browser.quit()
+        results.append(item)
+
+        if idx < len(accounts):
+            delay = ACCOUNT_DELAY + random.randint(0, 5)
+            log(f"等待 {delay} 秒后处理下一个账号")
+            time.sleep(delay)
 
     log("=" * 46)
     for r in results:
