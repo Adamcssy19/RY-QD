@@ -64,30 +64,67 @@ CAP_ENDPOINT = "https://cap.rainyun.cn/d70bd4ba88/"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36")
 
-# 注入页面的 fetch 钩子：记录 reward 相关请求（方法/状态/响应体）到 window.__ryFetchLog
+# 注入页面的钩子：记录 reward 相关请求（方法/状态/响应体）到 window.__ryFetchLog
+# 页面可能用 fetch 也可能用 XHR，两种都要勾住，否则会误判成"没发请求"
 FETCH_HOOK_JS = r"""
 (() => {
   if (window.__ryFetchHookInstalled) return;
   window.__ryFetchHookInstalled = true;
   window.__ryFetchLog = [];
-  const orig = window.fetch;
-  if (!orig) return;
-  window.fetch = async function (...args) {
-    const r = await orig.apply(this, args);
+  const push = (entry) => {
     try {
-      const req = args[0];
-      const url = (typeof req === 'string') ? req : ((req && req.url) || '');
-      const method = ((args[1] && args[1].method) || (req && req.method) || 'GET').toUpperCase();
-      if (url.indexOf('reward') >= 0) {
-        const clone = r.clone();
-        clone.text().then((t) => {
-          window.__ryFetchLog.push({url: url, method: method, status: r.status, body: t.slice(0, 500)});
-          if (window.__ryFetchLog.length > 30) window.__ryFetchLog.shift();
-        }).catch(() => {});
-      }
+      window.__ryFetchLog.push(entry);
+      if (window.__ryFetchLog.length > 40) window.__ryFetchLog.shift();
     } catch (e) {}
-    return r;
   };
+  const isReward = (url) => String(url || '').indexOf('reward') >= 0;
+
+  const orig = window.fetch;
+  if (orig) {
+    window.fetch = async function (...args) {
+      const r = await orig.apply(this, args);
+      try {
+        const req = args[0];
+        const url = (typeof req === 'string') ? req : ((req && req.url) || '');
+        const method = ((args[1] && args[1].method) || (req && req.method) || 'GET').toUpperCase();
+        if (isReward(url)) {
+          const clone = r.clone();
+          clone.text().then((t) => push({
+            src: 'fetch', url: url, method: method, status: r.status,
+            body: String(t).slice(0, 500)
+          })).catch(() => {});
+        }
+      } catch (e) {}
+      return r;
+    };
+  }
+
+  const XHR = window.XMLHttpRequest;
+  if (XHR && XHR.prototype && !XHR.prototype.__ryHooked) {
+    const open = XHR.prototype.open;
+    const send = XHR.prototype.send;
+    XHR.prototype.open = function (method, url, ...rest) {
+      try { this.__ryMethod = method; this.__ryUrl = url; } catch (e) {}
+      return open.apply(this, [method, url].concat(rest));
+    };
+    XHR.prototype.send = function (...args) {
+      try {
+        if (isReward(this.__ryUrl)) {
+          this.addEventListener('loadend', () => {
+            let body = '';
+            try { body = this.responseText || ''; } catch (e) {}
+            push({
+              src: 'xhr', url: this.__ryUrl,
+              method: String(this.__ryMethod || '').toUpperCase(),
+              status: this.status, body: String(body).slice(0, 500)
+            });
+          });
+        }
+      } catch (e) {}
+      return send.apply(this, args);
+    };
+    XHR.prototype.__ryHooked = true;
+  }
 })();
 """
 
@@ -239,9 +276,12 @@ class RainyunBrowser:
                 continue
             seen += 1
             body = str(e.get("body", ""))[:300]
-            log(f"签到接口返回：{e.get('url')} -> HTTP {e.get('status')} {body}", "WARN")
+            log(f"签到接口返回（{e.get('src', 'fetch')}）：{e.get('url')} -> HTTP {e.get('status')} {body}", "WARN")
         if not seen:
             log("未捕获到签到 POST 响应（页面点击可能没触发请求）", "WARN")
+        elif DEBUG:
+            for e in logs:
+                log(f"[诊断] {e.get('method')} {e.get('url')} -> HTTP {e.get('status')} {str(e.get('body', ''))[:200]}", "WARN")
 
     def api_get(self, path):
         """在页面上下文里调用接口，cookie / CSRF 天然正确。"""
@@ -411,6 +451,28 @@ class RainyunBrowser:
                 return (t.get("Status") == 2), t
         return None, None
 
+    def _find_reward_btn(self, reward, timeout=6):
+        """重新定位签到奖励按钮。验证/重渲染后旧元素会失效，必须每次重新查找。"""
+        icon_cls = "daily-check-in__icon--point" if reward == "point" else "daily-check-in__icon--ticket"
+        btn = self.page.ele(
+            f'xpath://button[contains(@class,"daily-check-in__reward")]'
+            f'[.//span[contains(@class,"{icon_cls}")]]', timeout=timeout)
+        if not btn:
+            # 只有一种奖励时直接点第一个
+            btn = self.page.ele('xpath://button[contains(@class,"daily-check-in__reward")]', timeout=3)
+        return btn
+
+    def _wait_captcha_and_solve(self, label="签到"):
+        """等 Cap 控件出现并完成验证。返回是否出现过控件。"""
+        for _ in range(14):
+            time.sleep(0.7)
+            if self._widget_exists():
+                log(f"触发人机验证，正在自动通过（{label}）")
+                if not self._click_widget():
+                    log("人机验证未通过", "WARN")
+                return True
+        return False
+
     def checkin(self, reward="point"):
         done, task = self.task_status()
         if done is None:
@@ -427,43 +489,35 @@ class RainyunBrowser:
         self._safe_click(badge)
         time.sleep(1.2)
 
-        icon_cls = "daily-check-in__icon--point" if reward == "point" else "daily-check-in__icon--ticket"
-        btn = self.page.ele(
-            f'xpath://button[contains(@class,"daily-check-in__reward")]'
-            f'[.//span[contains(@class,"{icon_cls}")]]', timeout=8)
-        if not btn:
-            # 只有一种奖励时直接点第一个
-            btn = self.page.ele('xpath://button[contains(@class,"daily-check-in__reward")]', timeout=5)
-        if not btn:
-            return False, "找不到奖励选择按钮", None
+        # Cap 验证通过后前端未必会自动重新提交。点一次没成功就重新定位按钮再点，
+        # 最多 2 轮；每轮都会处理可能再次出现的验证控件。
+        for attempt in range(1, 3):
+            btn = self._find_reward_btn(reward, timeout=8 if attempt == 1 else 3)
+            if not btn:
+                return False, "找不到奖励选择按钮", None
+            self._safe_click(btn)
+            self._wait_captcha_and_solve("签到")
 
-        try:
-            self.page.listen.start("user/reward/tasks")
-        except Exception:
-            pass
-        self._safe_click(btn)
-        # 等控件出现并点击；控件一出现就点，不等满
-        widget_seen = False
-        for _ in range(10):
-            time.sleep(0.7)
-            if self._widget_exists():
-                widget_seen = True
-                break
-        if widget_seen:
-            log("触发人机验证，正在自动通过（签到）")
-            if not self._click_widget():
-                log("人机验证未通过", "WARN")
-
-        # 以接口状态为准，最多等 8 秒确认
-        done2 = False
-        for _ in range(10):
-            done2, _ = self.task_status()
+            # 以接口状态为准，最多等 ~8 秒确认
+            done2 = False
+            for _ in range(10):
+                done2, _ = self.task_status()
+                if done2:
+                    break
+                time.sleep(0.8)
             if done2:
-                break
-            time.sleep(0.8)
-        if done2:
-            data = self.get_user() or {}
-            return True, f"签到成功（{'积分' if reward == 'point' else '抽奖券'}），当前积分 {data.get('Points')}", data
+                data = self.get_user() or {}
+                return True, f"签到成功（{'积分' if reward == 'point' else '抽奖券'}），当前积分 {data.get('Points')}", data
+
+            if attempt == 1:
+                # 页面重渲染可能把签到面板关掉，第二轮前确认面板还在
+                if not self._find_reward_btn(reward, timeout=1):
+                    badge = self.page.ele("css:button.daily-check-in-task", timeout=5)
+                    if badge:
+                        self._safe_click(badge)
+                        time.sleep(1.2)
+                log("首次点击未完成签到，重新定位按钮再点一次", "WARN")
+
         self._log_checkin_posts()
         return False, "签到请求未成功（可能验证未通过）", None
 
